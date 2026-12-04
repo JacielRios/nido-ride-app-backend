@@ -11,6 +11,7 @@ import { SupabaseService } from '../../../infrastructure/supabase/supabase.servi
 import type { Database } from '../../../infrastructure/supabase/database.types.js';
 import type { AuthenticatedUser } from '../../auth/domain/authenticated-user.js';
 import { RoutesService } from '../../routes/application/routes.service.js';
+import { routeOptionIdentity } from '../../routes/domain/route-option.js';
 import { CAMPUS_ORIGIN } from '../../routes/domain/campus-origin.js';
 import { PilotService } from '../../pilot/pilot.service.js';
 import { RIDE_FARE_CENTS } from '../domain/ride-fare.js';
@@ -151,23 +152,15 @@ export class RidesService {
       }
       if (existing) return { rideId: existing };
     }
-    const selectedStops = await this.routes.publicationStops(
-      user,
-      dto.corridorId,
-      dto.transportStopIds,
-    );
     const campusRide = {
       ...dto,
       origin: CAMPUS_ORIGIN,
       originAddress: CAMPUS_ORIGIN.address,
     };
-    const computed = await this.routes.computeWithCompatibleStops(user, {
-      origin: CAMPUS_ORIGIN,
-      destination: dto.destination,
-      departureTime: dto.departureTime,
-      corridorId: dto.corridorId,
-      transportStopIds: dto.transportStopIds,
-    });
+    const { selectedStops, computed } = await this.routes.publicationRoute(
+      user,
+      dto,
+    );
     const payload = {
       ...this.ridePayload(campusRide, computed, selectedStops),
       ...(dto.requestId && publicationRequest
@@ -191,11 +184,6 @@ export class RidesService {
   }
 
   async update(user: AuthenticatedUser, rideId: string, dto: UpdateRideDto) {
-    const selectedStops = await this.routes.publicationStops(
-      user,
-      dto.corridorId,
-      dto.transportStopIds,
-    );
     // An edit changes destination/details, never the existing trip's departure.
     // This also preserves booked/historical origins when older clients send one.
     const { data: ride, error: originError } = await this.client(user)
@@ -226,13 +214,11 @@ export class RidesService {
       origin,
       originAddress: ride.origin_address ?? undefined,
     };
-    const computed = await this.routes.computeWithCompatibleStops(user, {
+    const { selectedStops, computed } = await this.routes.publicationRoute(
+      user,
+      dto,
       origin,
-      destination: dto.destination,
-      departureTime: dto.departureTime,
-      corridorId: dto.corridorId,
-      transportStopIds: dto.transportStopIds,
-    });
+    );
     if (this.pilot?.db.enabled)
       return {
         rideId,
@@ -485,7 +471,9 @@ export class RidesService {
     // geometry and the client's ignored origin/polyline can vary across retries.
     return {
       vehicleId: dto.vehicleId,
-      corridorId: dto.corridorId,
+      corridorId: dto.routeOption ? null : dto.corridorId,
+      // The signed option carries a timestamp; only its geometry is intent.
+      route: dto.routeOption ? routeOptionIdentity(dto.routeOption) : null,
       favoriteRouteId: dto.favoriteRouteId ?? null,
       destination: { lat: dto.destination.lat, lng: dto.destination.lng },
       destinationAddress: dto.destinationAddress?.trim() || null,
@@ -498,13 +486,15 @@ export class RidesService {
 
   private ridePayload(
     dto: CreateRideDto,
-    computed: Awaited<ReturnType<RoutesService['computeWithCompatibleStops']>>,
+    computed: Awaited<
+      ReturnType<RoutesService['publicationRoute']>
+    >['computed'],
     selectedStopIds: string[],
   ) {
     return {
       vehicle_id: dto.vehicleId,
       favorite_route_id: dto.favoriteRouteId,
-      corridor_id: dto.corridorId,
+      corridor_id: computed.corridorId ?? null,
       origin_lat: dto.origin.lat,
       origin_lng: dto.origin.lng,
       destination_lat: dto.destination.lat,

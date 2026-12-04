@@ -18,6 +18,7 @@ import { RuntimeService } from '../application/runtime.service.js';
 import { TrackingService } from '../application/tracking.service.js';
 import { MapboxRouting } from '../infrastructure/mapbox-routing.js';
 import { progressToStop, shouldReroute } from '../domain/geospatial.js';
+import { committedGuide } from '../domain/route-guidance.js';
 import {
   LocationBatchDto,
   LocationSessionDto,
@@ -149,7 +150,11 @@ export class RuntimeController {
     const stops = snapshot.stops.filter(
       (s) => !['departed', 'skipped'].includes(s.state),
     );
-    const route = await this.maps.calculate(origin, stops);
+    const route = await this.maps.calculate(
+      origin,
+      stops,
+      committedGuide(snapshot.committedPolyline),
+    );
     if (
       dto.reason === 'traffic' &&
       snapshot.route &&

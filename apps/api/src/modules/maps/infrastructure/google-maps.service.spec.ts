@@ -117,4 +117,48 @@ describe('GoogleMapsService', () => {
     );
     expect(fetch).toHaveBeenCalledTimes(1);
   });
+
+  it('asks for alternatives once, without waypoints or traffic, and keeps at most three', async () => {
+    const route = (points: string, summary: string) => ({
+      overview_polyline: { points },
+      summary,
+      legs: [{ distance: { value: 1000 }, duration: { value: 120 } }],
+      bounds: {
+        northeast: { lat: 25.7, lng: -100.1 },
+        southwest: { lat: 25.6, lng: -100.3 },
+      },
+    });
+    const fetch = jest.spyOn(global, 'fetch').mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            status: 'OK',
+            routes: [
+              route('a', 'Av. Uno'),
+              route('a', 'Duplicada'),
+              route('b', 'Av. Dos'),
+              route('c', 'Av. Tres'),
+              route('d', 'Av. Cuatro'),
+            ],
+          }),
+        ),
+      ),
+    );
+    const maps = service('synthetic-server-key');
+    const origin = { lat: 25.66, lng: -100.24 };
+    const destination = { lat: 25.68, lng: -100.2 };
+    const routes = await maps.routeAlternatives(origin, destination);
+    expect(routes.map((item) => item.summary)).toEqual([
+      'Av. Uno',
+      'Av. Dos',
+      'Av. Tres',
+    ]);
+    const url = new URL(fetch.mock.calls[0][0] as string);
+    expect(url.searchParams.get('alternatives')).toBe('true');
+    expect(url.searchParams.has('waypoints')).toBe(false);
+    expect(url.searchParams.has('departure_time')).toBe(false);
+    // A repeated request within the cache window does not reach Google.
+    await maps.routeAlternatives(origin, destination);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
 });

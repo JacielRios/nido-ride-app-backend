@@ -3,7 +3,9 @@ import {
   Injectable,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseService } from '../../../infrastructure/supabase/supabase.service.js';
 import type { Database } from '../../../infrastructure/supabase/database.types.js';
@@ -14,10 +16,33 @@ import { CAMPUS_ORIGIN } from '../domain/campus-origin.js';
 import { PilotDatabase } from '../../pilot/pilot.database.js';
 import { RIDE_FARE_CENTS } from '../../rides/domain/ride-fare.js';
 import { projectToPath } from '../domain/corridor-geometry.js';
+import {
+  InvalidRouteOptionError,
+  type RouteOption,
+  sameDestination,
+  signRouteOption,
+  verifyRouteOption,
+} from '../domain/route-option.js';
 import type {
+  RouteAlternativesRequestDto,
   RoutePreviewRequestDto,
   SaveFavoriteRouteDto,
 } from '../presentation/route.dto.js';
+
+/** Maximum distance between a selectable stop and the chosen route. */
+export const STOP_CORRIDOR_METERS = 500;
+/** Departure references in front of the ITNL; never offered as drop-offs. */
+const CAMPUS_STOP_PREFIX = 'krow-initial-stop-';
+const CAMPUS_DEPARTURE_STOP = 'krow-initial-stop-2';
+
+/** What a ride or favorite is published with: a signed alternative, or a legacy avenue. */
+export interface PublicationRouteRequest {
+  routeOption?: string;
+  corridorId?: string;
+  destination: { lat: number; lng: number };
+  departureTime?: string;
+  transportStopIds?: string[];
+}
 
 type RoutesClient = SupabaseClient<Database>;
 type FavoriteRouteRow = Database['public']['Tables']['favorite_routes']['Row'];
@@ -37,7 +62,193 @@ export class RoutesService {
     private readonly supabase: SupabaseService,
     private readonly maps: GoogleMapsService,
     @Optional() private readonly pilot?: PilotDatabase,
+    @Optional() private readonly config?: ConfigService,
   ) {}
+
+  /**
+   * Up to three Google alternatives from the ITNL, each with the active stops
+   * within 500 m. Each option is signed so publishing reuses it unchanged.
+   */
+  async alternatives(
+    user: AuthenticatedUser,
+    dto: RouteAlternativesRequestDto,
+  ) {
+    const secret = this.routeOptionSecret();
+    const routes = await this.maps.routeAlternatives(
+      CAMPUS_ORIGIN,
+      dto.destination,
+    );
+    if (!routes.length)
+      throw new BadRequestException(
+        'Google Maps no encontró una ruta conducible',
+      );
+    const options = await Promise.all(
+      routes.map(async (route, index) => {
+        const routeGeoJson = decodeGooglePolyline(route.encodedPolyline);
+        const option: RouteOption = {
+          destination: { lat: dto.destination.lat, lng: dto.destination.lng },
+          encodedPolyline: route.encodedPolyline,
+          distanceMeters: route.distanceMeters,
+          durationSeconds: route.durationSeconds,
+          bounds: route.bounds,
+          summary: route.summary,
+          calculatedAt: route.calculatedAt,
+        };
+        return {
+          optionId: `route-${index + 1}`,
+          routeOption: signRouteOption(secret, option),
+          summary: route.summary,
+          encodedPolyline: route.encodedPolyline,
+          distanceMeters: route.distanceMeters,
+          durationSeconds: route.durationSeconds,
+          bounds: route.bounds,
+          compatibleStops: await this.dropoffStops(user, routeGeoJson),
+        };
+      }),
+    );
+    return { options };
+  }
+
+  /**
+   * Resolves the geometry and the stop list a ride or favorite is stored with.
+   * A signed alternative is never recalculated; the legacy avenue path stays
+   * for clients that still send corridorId.
+   */
+  async publicationRoute(
+    user: AuthenticatedUser,
+    request: PublicationRouteRequest,
+    origin: { lat: number; lng: number } = CAMPUS_ORIGIN,
+  ) {
+    if (request.routeOption) {
+      const option = this.readRouteOption(
+        request.routeOption,
+        request.destination,
+      );
+      const selectedStops = await this.alternativeStops(
+        user,
+        request.transportStopIds,
+      );
+      return {
+        selectedStops,
+        computed: {
+          preview: {
+            encodedPolyline: option.encodedPolyline,
+            distanceMeters: option.distanceMeters,
+            durationSeconds: option.durationSeconds,
+            bounds: option.bounds,
+            provider: 'google' as const,
+            calculatedAt: option.calculatedAt,
+          },
+          routeGeoJson: decodeGooglePolyline(option.encodedPolyline),
+          corridorId: null,
+          corridorName: null,
+          summary: option.summary,
+        },
+      };
+    }
+    if (!request.corridorId)
+      throw new BadRequestException('Selecciona una ruta en el mapa');
+    const selectedStops = await this.publicationStops(
+      user,
+      request.corridorId,
+      request.transportStopIds,
+    );
+    const computed = await this.computeWithCompatibleStops(user, {
+      origin,
+      destination: request.destination,
+      departureTime: request.departureTime,
+      corridorId: request.corridorId,
+      transportStopIds: request.transportStopIds,
+    });
+    return { selectedStops, computed };
+  }
+
+  private readRouteOption(
+    token: string,
+    destination: { lat: number; lng: number },
+  ) {
+    let option: RouteOption;
+    try {
+      option = verifyRouteOption(this.routeOptionSecret(), token);
+    } catch (error) {
+      if (error instanceof InvalidRouteOptionError)
+        throw new BadRequestException(error.message);
+      throw error;
+    }
+    if (!sameDestination(option.destination, destination))
+      throw new BadRequestException(
+        'La ruta seleccionada corresponde a otro destino. Vuelve a elegirla.',
+      );
+    return option;
+  }
+
+  /** ITNL departure first; the database checks every stop against the route. */
+  private async alternativeStops(
+    user: AuthenticatedUser,
+    transportStopIds?: string[],
+  ) {
+    if (
+      !transportStopIds?.length ||
+      new Set(transportStopIds).size !== transportStopIds.length
+    )
+      throw new BadRequestException(
+        'Selecciona al menos una parada de descenso',
+      );
+    const campus = await this.campusDepartureStop(user);
+    if (transportStopIds.includes(campus))
+      throw new BadRequestException(
+        'La salida del ITNL no puede ser una parada de descenso',
+      );
+    return [campus, ...transportStopIds];
+  }
+
+  private async dropoffStops(
+    user: AuthenticatedUser,
+    routeGeoJson: ReturnType<typeof decodeGooglePolyline>,
+  ) {
+    const { data, error } = await this.client(user).rpc(
+      'find_compatible_transport_stops',
+      { p_route_geojson: routeGeoJson, p_corridor_m: STOP_CORRIDOR_METERS },
+    );
+    if (error) throw new BadRequestException(error.message);
+    return (data ?? [])
+      .filter((stop) => !stop.external_id?.startsWith(CAMPUS_STOP_PREFIX))
+      .map((stop) => ({
+        stopId: stop.stop_id,
+        externalId: stop.external_id,
+        name: stop.name,
+        address: stop.address,
+        municipality: stop.municipality,
+        location: { lat: Number(stop.lat), lng: Number(stop.lng) },
+        distanceFromRouteMeters: Math.round(Number(stop.distance_from_route_m)),
+        routeFraction: Number(stop.route_fraction),
+      }));
+  }
+
+  private async campusDepartureStop(user: AuthenticatedUser) {
+    const { data: campus, error } = await this.client(user)
+      .from('transport_stops')
+      .select('stop_id')
+      .eq('external_id', CAMPUS_DEPARTURE_STOP)
+      .eq('active', true)
+      .maybeSingle();
+    if (error || !campus)
+      throw new BadRequestException(
+        'La parada de salida del ITNL no está disponible',
+      );
+    return campus.stop_id;
+  }
+
+  private routeOptionSecret() {
+    const secret =
+      this.config?.get<string>('ROUTE_OPTION_SECRET')?.trim() ||
+      this.config?.get<string>('GOOGLE_MAPS_API_KEY')?.trim();
+    if (!secret)
+      throw new ServiceUnavailableException(
+        'Google Maps no está configurado en el backend',
+      );
+    return secret;
+  }
 
   async preview(user: AuthenticatedUser, dto: RoutePreviewRequestDto) {
     const computed = await this.computeWithCompatibleStops(user, dto);
@@ -213,18 +424,9 @@ export class RoutesService {
         'Las paradas seleccionadas no pertenecen a una avenida activa',
       );
     }
-    const { data: campus, error } = await this.client(user)
-      .from('transport_stops')
-      .select('stop_id')
-      .eq('external_id', 'krow-initial-stop-2')
-      .eq('active', true)
-      .maybeSingle();
-    if (error || !campus)
-      throw new BadRequestException(
-        'La parada de salida del ITNL no está disponible',
-      );
+    const campus = await this.campusDepartureStop(user);
     return [
-      campus.stop_id,
+      campus,
       ...corridor.stops
         .filter((stop) => transportStopIds.includes(stop.stopId))
         .map((stop) => stop.stopId),
@@ -302,21 +504,16 @@ export class RoutesService {
     dto: SaveFavoriteRouteDto,
     routeId?: string,
   ) {
-    const selectedStops = await this.publicationStops(
-      user,
-      dto.corridorId,
-      dto.transportStopIds,
-    );
-    const computed = await this.computeWithCompatibleStops(user, {
-      origin: CAMPUS_ORIGIN,
-      destination: dto.destination,
+    const { selectedStops, computed } = await this.publicationRoute(user, {
+      routeOption: dto.routeOption,
       corridorId: dto.corridorId,
+      destination: dto.destination,
       transportStopIds: dto.transportStopIds,
     });
     const payload = {
       route_id: routeId,
       name: dto.name,
-      corridor_id: dto.corridorId,
+      corridor_id: dto.routeOption ? null : dto.corridorId,
       origin_place_id: CAMPUS_ORIGIN.placeId,
       origin_address: CAMPUS_ORIGIN.address,
       origin_lat: CAMPUS_ORIGIN.lat,
@@ -351,7 +548,9 @@ export class RoutesService {
         const stop = Array.isArray(item.transport_stop)
           ? item.transport_stop[0]
           : item.transport_stop;
+        // The ITNL departure is implicit; a favorite lists only its drop-offs.
         return stop &&
+          !stop.external_id?.startsWith(CAMPUS_STOP_PREFIX) &&
           (!route.corridor_id || stop.corridor_id === route.corridor_id)
           ? {
               stopId: stop.stop_id,

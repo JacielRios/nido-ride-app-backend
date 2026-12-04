@@ -18,6 +18,15 @@ export interface GoogleRoutePreview {
   provider: 'google';
   calculatedAt: string;
 }
+export interface GoogleRouteAlternative extends GoogleRoutePreview {
+  /** Google's short road description, e.g. "Av. Eloy Cavazos". */
+  summary: string;
+}
+
+/** Google returns at most three driving alternatives; KROW never shows more. */
+export const MAX_ROUTE_ALTERNATIVES = 3;
+/** Alternatives omit traffic, so identical requests can be reused for longer. */
+const ALTERNATIVES_CACHE_MS = 10 * 60_000;
 
 @Injectable()
 export class GoogleMapsService {
@@ -143,7 +152,61 @@ export class GoogleMapsService {
     };
   }
 
-  private async get(base: string, params: Params): Promise<any> {
+  /**
+   * Up to three drivable routes, without waypoints or departure time: the
+   * cheapest Directions request and the only one for which Google returns
+   * alternatives. The chosen geometry is persisted as-is, never recomputed.
+   */
+  async routeAlternatives(
+    origin: { lat: number; lng: number },
+    destination: { lat: number; lng: number },
+  ): Promise<GoogleRouteAlternative[]> {
+    const json = await this.get(
+      'https://maps.googleapis.com/maps/api/directions/json',
+      {
+        origin: `${origin.lat},${origin.lng}`,
+        destination: `${destination.lat},${destination.lng}`,
+        mode: 'driving',
+        language: 'es',
+        alternatives: 'true',
+      },
+      ALTERNATIVES_CACHE_MS,
+    );
+    if (json.status === 'ZERO_RESULTS') return [];
+    this.assertOk(json);
+    const calculatedAt = new Date().toISOString();
+    const seen = new Set<string>();
+    const routes: GoogleRouteAlternative[] = [];
+    for (const route of (json.routes ?? []) as any[]) {
+      const encodedPolyline = route?.overview_polyline?.points;
+      if (typeof encodedPolyline !== 'string' || seen.has(encodedPolyline))
+        continue;
+      seen.add(encodedPolyline);
+      routes.push({
+        encodedPolyline,
+        distanceMeters: (route.legs ?? []).reduce(
+          (sum: number, leg: any) => sum + (leg.distance?.value ?? 0),
+          0,
+        ),
+        durationSeconds: (route.legs ?? []).reduce(
+          (sum: number, leg: any) => sum + (leg.duration?.value ?? 0),
+          0,
+        ),
+        bounds: route.bounds,
+        summary: typeof route.summary === 'string' ? route.summary : '',
+        provider: 'google',
+        calculatedAt,
+      });
+      if (routes.length === MAX_ROUTE_ALTERNATIVES) break;
+    }
+    return routes;
+  }
+
+  private async get(
+    base: string,
+    params: Params,
+    cacheMs = 60_000,
+  ): Promise<any> {
     if (!this.apiKey)
       throw new ServiceUnavailableException(
         'Google Maps no está configurado en el backend',
@@ -157,13 +220,13 @@ export class GoogleMapsService {
     if (cached && cached.expiresAt > Date.now()) return cached.value;
     const pending = this.inflight.get(url);
     if (pending) return pending;
-    const request = this.fetchAndCache(url).finally(() =>
+    const request = this.fetchAndCache(url, cacheMs).finally(() =>
       this.inflight.delete(url),
     );
     this.inflight.set(url, request);
     return request;
   }
-  private async fetchAndCache(url: string): Promise<unknown> {
+  private async fetchAndCache(url: string, cacheMs: number): Promise<unknown> {
     let lastError: unknown;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (Date.now() - this.budget.startedAt >= 60000)
@@ -181,7 +244,7 @@ export class GoogleMapsService {
         const value = await response.json();
         if (this.cache.size >= 256)
           this.cache.delete(String(this.cache.keys().next().value));
-        this.cache.set(url, { value, expiresAt: Date.now() + 60_000 });
+        this.cache.set(url, { value, expiresAt: Date.now() + cacheMs });
         return value;
       } catch (error) {
         lastError = error;

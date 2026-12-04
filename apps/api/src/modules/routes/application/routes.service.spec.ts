@@ -6,6 +6,8 @@ import type { GoogleMapsService } from '../../maps/infrastructure/google-maps.se
 import type { PilotDatabase } from '../../pilot/pilot.database.js';
 import { CAMPUS_ORIGIN } from '../domain/campus-origin.js';
 import type { SaveFavoriteRouteDto } from '../presentation/route.dto.js';
+import type { ConfigService } from '@nestjs/config';
+import { verifyRouteOption } from '../domain/route-option.js';
 import { RoutesService } from './routes.service.js';
 
 describe('RoutesService origin and failure safeguards', () => {
@@ -22,8 +24,9 @@ describe('RoutesService origin and failure safeguards', () => {
     lat: 25.7,
     lng: -100.3,
   };
+  const corridorId = '77777777-7777-4777-8777-777777777777';
   const dto: SaveFavoriteRouteDto = {
-    corridorId: '77777777-7777-4777-8777-777777777777',
+    corridorId,
     name: 'Ruta frecuente',
     origin: historicalOrigin,
     destination: { address: 'Destino', lat: 25.68, lng: -100.2 },
@@ -87,7 +90,7 @@ describe('RoutesService origin and failure safeguards', () => {
     );
     const corridorSpy = jest.spyOn(service, 'corridors').mockResolvedValue([
       {
-        corridorId: dto.corridorId,
+        corridorId: corridorId,
         name: 'Avenida',
         code: 'test',
         direction: null,
@@ -158,7 +161,7 @@ describe('RoutesService origin and failure safeguards', () => {
         origin_lat: CAMPUS_ORIGIN.lat,
         origin_lng: CAMPUS_ORIGIN.lng,
         transport_stop_ids: ['campus-stop', 'verified-stop'],
-        corridor_id: dto.corridorId,
+        corridor_id: corridorId,
         default_price_per_seat: 34,
       });
       expect(payload).toHaveProperty(
@@ -239,7 +242,7 @@ describe('RoutesService origin and failure safeguards', () => {
     }));
     corridorSpy.mockResolvedValue([
       {
-        corridorId: dto.corridorId,
+        corridorId: corridorId,
         name: 'Avenida',
         code: 'test',
         direction: null,
@@ -249,7 +252,7 @@ describe('RoutesService origin and failure safeguards', () => {
     await service.preview(user, {
       origin: CAMPUS_ORIGIN,
       destination: locations[2],
-      corridorId: dto.corridorId,
+      corridorId: corridorId,
       transportStopIds: ['selected-2'],
     });
     expect(routePreview).toHaveBeenCalledWith(
@@ -262,7 +265,7 @@ describe('RoutesService origin and failure safeguards', () => {
       service.preview(user, {
         origin: CAMPUS_ORIGIN,
         destination: locations[0],
-        corridorId: dto.corridorId,
+        corridorId: corridorId,
         transportStopIds: ['selected-2'],
       }),
     ).rejects.toThrow('dentro del trayecto');
@@ -285,19 +288,266 @@ describe('RoutesService origin and failure safeguards', () => {
       .spyOn(service as unknown as { client: () => unknown }, 'client')
       .mockReturnValue(supabaseClient);
     expect(
-      await service.publicationStops(user, dto.corridorId, ['verified-stop']),
+      await service.publicationStops(user, corridorId, ['verified-stop']),
     ).toEqual([campusId, 'verified-stop']);
     await expect(
-      service.publicationStops(user, dto.corridorId, []),
+      service.publicationStops(user, corridorId, []),
     ).rejects.toThrow('al menos una');
     await expect(
-      service.publicationStops(user, dto.corridorId, ['foreign-stop']),
+      service.publicationStops(user, corridorId, ['foreign-stop']),
     ).rejects.toThrow('avenida activa');
     await expect(
-      service.publicationStops(user, dto.corridorId, [
+      service.publicationStops(user, corridorId, [
         'verified-stop',
         'verified-stop',
       ]),
     ).rejects.toThrow('avenida activa');
+  });
+
+  describe('Google alternatives without an avenue', () => {
+    const secret = 'synthetic-route-secret';
+    const config = {
+      get: (key: string) =>
+        key === 'ROUTE_OPTION_SECRET' ? secret : undefined,
+    } as unknown as ConfigService;
+    const alternative = (summary: string, encodedPolyline: string) => ({
+      ...preview,
+      encodedPolyline,
+      summary,
+    });
+
+    function alternativesSetup() {
+      const rpc =
+        jest.fn<
+          (
+            name: string,
+            args: Record<string, unknown>,
+          ) => Promise<{ data: unknown; error: { message: string } | null }>
+        >();
+      rpc.mockImplementation((name) =>
+        Promise.resolve({
+          data:
+            name === 'find_compatible_transport_stops'
+              ? [
+                  {
+                    stop_id: 'campus-front',
+                    external_id: 'krow-initial-stop-1',
+                    name: 'ITNL',
+                    address: null,
+                    municipality: null,
+                    lat: 25.664,
+                    lng: -100.243,
+                    distance_from_route_m: 5,
+                    route_fraction: 0,
+                  },
+                  {
+                    stop_id: 'route-stop',
+                    external_id: 'catalog-stop',
+                    name: 'Parada en la ruta',
+                    address: 'Calle',
+                    municipality: 'Guadalupe',
+                    lat: 25.67,
+                    lng: -100.22,
+                    distance_from_route_m: 120.4,
+                    route_fraction: 0.4,
+                  },
+                ]
+              : 'saved-favorite',
+          error: null,
+        }),
+      );
+      const campusQuery = {
+        eq: jest.fn(),
+        maybeSingle: jest
+          .fn<() => Promise<{ data: { stop_id: string }; error: null }>>()
+          .mockResolvedValue({
+            data: { stop_id: 'campus-central' },
+            error: null,
+          }),
+      };
+      campusQuery.eq.mockReturnValue(campusQuery);
+      const forUser = jest.fn().mockReturnValue({
+        rpc,
+        from: () => ({ select: () => campusQuery }),
+      });
+      const routeAlternatives = jest
+        .fn<GoogleMapsService['routeAlternatives']>()
+        .mockResolvedValue([
+          alternative('Av. Pablo Livas', '_p~iF~ps|U_ulLnnqC_mqNvxq`@'),
+          alternative('Av. Benito Juárez', '_p~iF~ps|U_ulLnnqC'),
+        ]);
+      const routePreview = jest.fn<GoogleMapsService['routePreview']>();
+      const service = new RoutesService(
+        { forUser } as unknown as SupabaseService,
+        { routeAlternatives, routePreview } as unknown as GoogleMapsService,
+        undefined,
+        config,
+      );
+      return { service, rpc, routeAlternatives, routePreview };
+    }
+
+    it('offers each Google alternative from the ITNL with its own drop-off stops', async () => {
+      const { service, routeAlternatives } = alternativesSetup();
+      const { options } = await service.alternatives(user, {
+        destination: dto.destination,
+      });
+      expect(routeAlternatives).toHaveBeenCalledWith(
+        CAMPUS_ORIGIN,
+        dto.destination,
+      );
+      expect(options).toHaveLength(2);
+      expect(options[0]).toMatchObject({
+        optionId: 'route-1',
+        summary: 'Av. Pablo Livas',
+        compatibleStops: [
+          { stopId: 'route-stop', distanceFromRouteMeters: 120 },
+        ],
+      });
+      // ITNL departure references are never offered as drop-offs.
+      expect(
+        options[0].compatibleStops.some(
+          (stop) => stop.stopId === 'campus-front',
+        ),
+      ).toBe(false);
+      expect(verifyRouteOption(secret, options[1].routeOption).summary).toBe(
+        'Av. Benito Juárez',
+      );
+    });
+
+    it('publishes the chosen alternative unchanged, without asking Google again', async () => {
+      const { service, routeAlternatives, routePreview } = alternativesSetup();
+      const { options } = await service.alternatives(user, {
+        destination: dto.destination,
+      });
+      routeAlternatives.mockClear();
+      const resolved = await service.publicationRoute(user, {
+        routeOption: options[1].routeOption,
+        destination: dto.destination,
+        transportStopIds: ['route-stop'],
+      });
+      expect(routeAlternatives).not.toHaveBeenCalled();
+      expect(routePreview).not.toHaveBeenCalled();
+      expect(resolved.selectedStops).toEqual(['campus-central', 'route-stop']);
+      expect(resolved.computed).toMatchObject({
+        corridorId: null,
+        preview: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
+      });
+    });
+
+    it('rejects tampered options, other destinations and missing stops', async () => {
+      const { service } = alternativesSetup();
+      const { options } = await service.alternatives(user, {
+        destination: dto.destination,
+      });
+      const token = options[0].routeOption;
+      await expect(
+        service.publicationRoute(user, {
+          routeOption: `${token.slice(0, -2)}xx`,
+          destination: dto.destination,
+          transportStopIds: ['route-stop'],
+        }),
+      ).rejects.toThrow('no es válida');
+      await expect(
+        service.publicationRoute(user, {
+          routeOption: token,
+          destination: { lat: 25.7, lng: -100.1 },
+          transportStopIds: ['route-stop'],
+        }),
+      ).rejects.toThrow('otro destino');
+      await expect(
+        service.publicationRoute(user, {
+          routeOption: token,
+          destination: dto.destination,
+          transportStopIds: [],
+        }),
+      ).rejects.toThrow('al menos una parada');
+      await expect(
+        service.publicationRoute(user, {
+          routeOption: token,
+          destination: dto.destination,
+          transportStopIds: ['campus-central'],
+        }),
+      ).rejects.toThrow('salida del ITNL');
+    });
+
+    it('saves a favorite of an alternative without an avenue', async () => {
+      const { service, rpc } = alternativesSetup();
+      const { options } = await service.alternatives(user, {
+        destination: dto.destination,
+      });
+      await service.createFavorite(user, {
+        ...dto,
+        corridorId: undefined,
+        routeOption: options[0].routeOption,
+        transportStopIds: ['route-stop'],
+      });
+      const payload = rpc.mock.calls.find(
+        ([name]) => name === 'upsert_favorite_route',
+      )?.[1].p_payload;
+      expect(payload).toMatchObject({
+        corridor_id: null,
+        transport_stop_ids: ['campus-central', 'route-stop'],
+        origin_lat: CAMPUS_ORIGIN.lat,
+      });
+    });
+  });
+
+  it('lists a favorite without an avenue with its drop-offs only', async () => {
+    const stop = (id: string, external: string, order: number) => ({
+      stop_order: order,
+      route_fraction: order / 10,
+      transport_stop: {
+        stop_id: id,
+        external_id: external,
+        name: id,
+        address: null,
+        municipality: null,
+        latitude: 25.67,
+        longitude: -100.2,
+        active: true,
+        stop_type: 'general',
+        corridor_id: null,
+        direction: null,
+      },
+    });
+    const order = jest.fn(() =>
+      Promise.resolve({
+        data: [
+          {
+            route_id: 'favorite',
+            corridor_id: null,
+            corridor: null,
+            name: 'Casa',
+            origin_place_id: null,
+            origin_address: 'ITNL',
+            origin_lat: 25.66,
+            origin_lng: -100.24,
+            destination_place_id: null,
+            destination_address: 'Casa',
+            destination_lat: 25.68,
+            destination_lng: -100.2,
+            default_vehicle_id: null,
+            default_available_seats: null,
+            default_price_per_seat: null,
+            created_at: '',
+            updated_at: '',
+            favorite_route_stops: [
+              stop('campus-central', 'krow-initial-stop-2', 1),
+              stop('route-stop', 'catalog-stop', 2),
+            ],
+          },
+        ],
+        error: null,
+      }),
+    );
+    const service = new RoutesService(
+      {
+        forUser: () => ({ from: () => ({ select: () => ({ order }) }) }),
+      } as unknown as SupabaseService,
+      {} as GoogleMapsService,
+    );
+    const [favorite] = await service.listFavorites(user);
+    expect(favorite.corridorId).toBeNull();
+    expect(favorite.stops.map((item) => item.stopId)).toEqual(['route-stop']);
   });
 });

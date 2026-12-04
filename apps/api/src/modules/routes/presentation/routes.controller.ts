@@ -15,7 +15,11 @@ import { CurrentUser } from '../../auth/presentation/current-user.decorator.js';
 import { SupabaseAuthGuard } from '../../auth/presentation/supabase-auth.guard.js';
 import { RoutesService } from '../application/routes.service.js';
 import { MapsRateLimitGuard } from '../../maps/presentation/maps-rate-limit.guard.js';
-import { RoutePreviewRequestDto, SaveFavoriteRouteDto } from './route.dto.js';
+import {
+  RouteAlternativesRequestDto,
+  RoutePreviewRequestDto,
+  SaveFavoriteRouteDto,
+} from './route.dto.js';
 
 @ApiTags('routes')
 @ApiBearerAuth()
@@ -35,6 +39,14 @@ export class RoutesController {
     @Body() dto: RoutePreviewRequestDto,
   ) {
     return this.routes.preview(user, dto);
+  }
+
+  @Post('alternatives')
+  alternatives(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: RouteAlternativesRequestDto,
+  ) {
+    return this.routes.alternatives(user, dto);
   }
 
   @Get('favorites')

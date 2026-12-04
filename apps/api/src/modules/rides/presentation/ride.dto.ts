@@ -14,6 +14,8 @@ import {
   Max,
   MaxLength,
   Min,
+  MinLength,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { CAMPUS_ORIGIN } from '../../routes/domain/campus-origin.js';
@@ -25,7 +27,16 @@ export class CoordinateDto {
 
 export class CreateRideDto {
   @IsOptional() @IsUUID('4') requestId?: string;
-  @IsDefined() @IsUUID() corridorId!: string;
+  /** Legacy clients: avenue of the pilot catalog. New clients send routeOption. */
+  @ValidateIf((dto: CreateRideDto) => !dto.routeOption)
+  @IsUUID()
+  corridorId?: string;
+  /** Signed Google alternative from POST /routes/alternatives; never recalculated. */
+  @ValidateIf((dto: CreateRideDto) => !dto.corridorId)
+  @IsString()
+  @MinLength(1)
+  @MaxLength(64_000)
+  routeOption?: string;
   @IsUUID() vehicleId!: string;
   @IsOptional() @IsUUID() favoriteRouteId?: string;
   @IsDefined()

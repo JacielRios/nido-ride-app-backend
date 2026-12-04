@@ -13,6 +13,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { CoordinateDto } from '../../rides/presentation/ride.dto.js';
@@ -46,8 +47,27 @@ export class RoutePreviewRequestDto {
   @IsOptional() @IsDateString() departureTime?: string;
 }
 
+/** Signed Google alternative returned by POST /routes/alternatives. */
+export const ROUTE_OPTION_MAX_LENGTH = 64_000;
+
+export class RouteAlternativesRequestDto {
+  @IsDefined()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => CoordinateDto)
+  destination!: CoordinateDto;
+}
+
 export class SaveFavoriteRouteDto {
-  @IsDefined() @IsUUID() corridorId!: string;
+  /** Legacy clients: avenue of the pilot catalog. New clients send routeOption. */
+  @ValidateIf((dto: SaveFavoriteRouteDto) => !dto.routeOption)
+  @IsUUID()
+  corridorId?: string;
+  @ValidateIf((dto: SaveFavoriteRouteDto) => !dto.corridorId)
+  @IsString()
+  @MinLength(1)
+  @MaxLength(ROUTE_OPTION_MAX_LENGTH)
+  routeOption?: string;
   @IsString() @MinLength(1) @MaxLength(80) name!: string;
   @IsDefined()
   @IsObject()

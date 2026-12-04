@@ -15,6 +15,7 @@ import {
   routeProgress,
   shouldReroute,
 } from '../domain/geospatial.js';
+import { committedGuide } from '../domain/route-guidance.js';
 
 /** Coalesces fixes into one bounded job per ride; provider latency never blocks GPS ingestion. */
 @Injectable()
@@ -144,7 +145,12 @@ export class GeospatialWorker implements OnModuleInit, OnModuleDestroy {
     const stops = snapshot.stops.filter(
       (s) => !['departed', 'skipped'].includes(s.state),
     );
-    const alternative = await this.maps.calculate(position, stops);
+    // Reroutes return to the road the driver chose at publication.
+    const alternative = await this.maps.calculate(
+      position,
+      stops,
+      committedGuide(snapshot.committedPolyline),
+    );
     const reason = deviation ? 'deviation' : 'traffic';
     // Compare routes from the same current position, never the original total duration.
     if (

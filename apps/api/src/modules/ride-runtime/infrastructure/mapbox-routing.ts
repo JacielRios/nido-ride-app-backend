@@ -7,6 +7,10 @@ import {
 import { ConfigService } from '@nestjs/config';
 import type { Coordinate, NavigationRoute } from '../domain/protocol.js';
 import { RuntimeStreams } from './runtime-streams.js';
+import {
+  GUIDE_BEARING_TOLERANCE,
+  guidedPoints,
+} from '../domain/route-guidance.js';
 
 interface DirectionsResponse {
   code: string;
@@ -27,8 +31,10 @@ export class MapboxRouting {
   async calculate(
     origin: Coordinate | undefined,
     stops: Array<Coordinate & { stopId: string }>,
+    /** Route the driver chose at publication; guide points keep the provider on it. */
+    guide: Coordinate[] = [],
   ): Promise<NavigationRoute> {
-    const points = origin ? [origin, ...stops] : stops;
+    const points = guidedPoints(origin, stops, guide);
     if (points.length < 2)
       throw new BadRequestException('Se requieren dos puntos para calcular');
     const token = this.config.getOrThrow<string>('MAPBOX_ACCESS_TOKEN');
@@ -47,7 +53,14 @@ export class MapboxRouting {
       legs: [],
       trafficAvailable: false,
     };
-    // Split on actual stops, preserving order and a shared boundary between requests.
+    // Provider legs end at stops, guide points and request boundaries; KROW keeps
+    // one leg per stop by merging the legs that end anywhere else.
+    let pending = {
+      distanceMeters: 0,
+      durationSeconds: 0,
+      steps: [] as unknown[],
+    };
+    // Split preserving order and a shared boundary between requests.
     for (let offset = 0; offset < points.length - 1; offset += 24) {
       const quotaKey = `krow:mapbox:quota:${Math.floor(Date.now() / 60000)}`;
       const count = await redis.incr(quotaKey);
@@ -56,10 +69,17 @@ export class MapboxRouting {
         throw new ServiceUnavailableException(
           'Capacidad de rutas temporalmente agotada',
         );
-      const coordinates = points
-        .slice(offset, offset + 25)
-        .map((p) => `${p.lng},${p.lat}`)
-        .join(';');
+      const chunk = points.slice(offset, offset + 25);
+      const coordinates = chunk.map((p) => `${p.lng},${p.lat}`).join(';');
+      // Guide points are silent: they shape the path without ending a leg.
+      const waypoints = chunk
+        .map((p, index) => ({ p, index }))
+        .filter(
+          ({ p, index }) =>
+            index === 0 || index === chunk.length - 1 || p.stopId !== undefined,
+        )
+        .map(({ index }) => index);
+      const guided = waypoints.length < chunk.length;
       const url = new URL(
         `https://api.mapbox.com/directions/v5/mapbox/driving-traffic/${coordinates}`,
       );
@@ -71,6 +91,18 @@ export class MapboxRouting {
         language: 'es',
         annotations: 'distance,duration,congestion_numeric,maxspeed',
         alternatives: 'false',
+        ...(guided
+          ? {
+              waypoints: waypoints.join(';'),
+              bearings: chunk
+                .map((p, index) =>
+                  p.bearing !== undefined && !waypoints.includes(index)
+                    ? `${p.bearing},${GUIDE_BEARING_TOLERANCE}`
+                    : '',
+                )
+                .join(';'),
+            }
+          : {}),
       }).toString();
       try {
         const response = await fetch(url, {
@@ -86,7 +118,7 @@ export class MapboxRouting {
           !Number.isFinite(result.duration) ||
           result.geometry?.type !== 'LineString' ||
           result.geometry.coordinates.length < 2 ||
-          result.legs?.length !== Math.min(24, points.length - 1 - offset)
+          result.legs?.length !== waypoints.length - 1
         )
           throw new Error('invalid_route');
         if (
@@ -107,13 +139,19 @@ export class MapboxRouting {
         );
         route.distanceMeters += result.distance;
         route.durationSeconds += result.duration;
-        route.legs.push(
-          ...result.legs.map((l) => ({
-            distanceMeters: l.distance,
-            durationSeconds: l.duration,
-            steps: l.steps,
-          })),
-        );
+        result.legs.forEach((leg, index) => {
+          pending = {
+            distanceMeters: pending.distanceMeters + leg.distance,
+            durationSeconds: pending.durationSeconds + leg.duration,
+            steps: [...pending.steps, ...leg.steps],
+          };
+          const end = chunk[waypoints[index + 1]];
+          const last = offset + waypoints[index + 1] === points.length - 1;
+          if (end.stopId !== undefined || last) {
+            route.legs.push(pending);
+            pending = { distanceMeters: 0, durationSeconds: 0, steps: [] };
+          }
+        });
       } catch {
         const failures = await redis.incr('krow:mapbox:failures');
         await redis.expire('krow:mapbox:failures', 60);

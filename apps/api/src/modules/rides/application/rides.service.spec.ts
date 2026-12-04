@@ -2,7 +2,7 @@ import { jest } from '@jest/globals';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { SupabaseService } from '../../../infrastructure/supabase/supabase.service.js';
 import type { AuthenticatedUser } from '../../auth/domain/authenticated-user.js';
-import type { RoutesService } from '../../routes/application/routes.service.js';
+import { RoutesService } from '../../routes/application/routes.service.js';
 import { RidesService } from './rides.service.js';
 import { CAMPUS_ORIGIN } from '../../routes/domain/campus-origin.js';
 
@@ -89,6 +89,9 @@ describe('RidesService commands', () => {
       forUser: jest.fn().mockReturnValue(client),
     } as unknown as SupabaseService;
     const routes = {
+      // The real resolver runs over the mocked legacy avenue collaborators.
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked as routes.publicationRoute
+      publicationRoute: RoutesService.prototype.publicationRoute,
       computeWithCompatibleStops: compute,
       publicationStops: jest
         .fn<() => Promise<string[]>>()
